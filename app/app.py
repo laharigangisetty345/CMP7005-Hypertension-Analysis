@@ -157,7 +157,7 @@ def rate_bar(table, col, title, average=None):
         hover_data={"Patients": True, "Cases": True, "Rate": ":.1f", "Label": False},
         category_orders={col: list(table[col])}, labels=LABELS, title=title,
     )
-    fig.update_traces(marker_color=BLUE, textposition="inside", insidetextanchor="end",
+    fig.update_traces(marker_color=BLUE, textposition="inside", insidetextanchor="start",
                       textfont=dict(color="white"), error_y=dict(color=GREY, thickness=1.2))
     if average is not None:
         fig.add_hline(y=average, line_dash="dash", line_color=RED,
@@ -232,8 +232,8 @@ def describe_group(data, age, gender, family):
 
 
 def explain(how, shows, means, caution):
-    st.caption(f"📖 **How to read:** {how}")
-    st.markdown(f"**What the data shows:** {shows}")
+    st.caption(how)
+    st.markdown(shows)
     st.success(f"**Why it matters for the clinic:** {means}")
     st.caption(f"⚠️ **Be careful:** {caution}")
 
@@ -245,7 +245,8 @@ def sidebar_filters(data):
         st.session_state.setdefault(key, value)
 
     st.sidebar.header("Choose a patient group")
-    st.sidebar.caption("These filters change the Data Overview and Explore Patterns tabs.")
+    st.sidebar.caption("Filters change the Data Overview and Explore Patterns tabs. "
+                       "Key Findings always use all 5,000 patients.")
     age = st.sidebar.slider("Age range", age_min, age_max, key="age")
     gender = st.sidebar.multiselect("Gender", defaults["gender"], key="gender")
     family = st.sidebar.multiselect("Family history of hypertension", defaults["family"], key="family")
@@ -259,7 +260,7 @@ def sidebar_filters(data):
     return selected, group, noun
 
 
-def show_overview(selected, everyone, group, noun):
+def show_overview(selected, everyone, group, noun, gaps):
     st.subheader("What is our patient population like?")
     overall = everyone["Hypertension_Code"].mean() * 100
     rate = selected["Hypertension_Code"].mean() * 100
@@ -275,6 +276,11 @@ def show_overview(selected, everyone, group, noun):
     st.caption(f"Ages {selected['Age'].min():.0f} to {selected['Age'].max():.0f}. "
                f"For context, about 1 in 3 UK adults has hypertension (NHS England, 2023); "
                f"this clinic's overall rate is {overall:.0f}%.")
+    if not gaps.empty:
+        best = gaps.iloc[-1]
+        st.markdown(f"**Biggest difference in this group:** {best['Factor'].lower()} "
+                    f"(highest {best['Highest group']}, lowest {best['Lowest group']}). "
+                    "See **Explore Patterns** for every factor.")
 
     left, right = st.columns(2)
     with left:
@@ -453,11 +459,10 @@ def show_findings(everyone):
     FINDINGS[choice](everyone)
 
 
-def show_explorer(selected, group, noun):
+def show_explorer(selected, group, noun, gaps):
     average = selected["Hypertension_Code"].mean() * 100
 
     st.subheader("Which factors matter most for the selected patients?")
-    gaps = factor_gaps(selected)
     if gaps.empty:
         st.info("This group is too small to rank factors (each group needs at least 30 patients). Widen the filters.")
     else:
@@ -572,9 +577,8 @@ def main():
 
     st.title("🩺 Hypertension Risk Factor Explorer")
     st.markdown("An educational tool for practice nurses and GPs to understand which patient characteristics "
-                "are linked to hypertension in this clinic's population.")
-    st.warning("**For exploring patterns only.** This app does not diagnose or predict hypertension for any "
-               "individual patient.")
+                "are linked to hypertension in this clinic's population. It shows patterns across groups, "
+                "not a diagnosis for any individual patient.")
 
     overview, findings, explore, about = st.tabs(
         ["📊 Data Overview", "💡 Key Findings", "🔍 Explore Patterns", "ℹ️ About & Limitations"])
@@ -588,10 +592,11 @@ def main():
             with tab:
                 st.error("No patients match these filters. Please widen your selection or press Reset filters.")
         return
+    gaps = factor_gaps(selected)
     with overview:
-        show_overview(selected, everyone, group, noun)
+        show_overview(selected, everyone, group, noun, gaps)
     with explore:
-        show_explorer(selected, group, noun)
+        show_explorer(selected, group, noun, gaps)
 
 
 main()
