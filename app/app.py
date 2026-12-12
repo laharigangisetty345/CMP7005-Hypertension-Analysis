@@ -1,31 +1,46 @@
+"""Hypertension Risk Factor Explorer.
+
+A Streamlit decision-support and educational tool for practice nurses and GPs.
+It shows patterns in an anonymised patient dataset. It does NOT diagnose or
+predict hypertension for any individual patient.
+
+Run from the project folder with:  streamlit run app/app.py
+"""
+
+import math
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-st.set_page_config(page_title="Hypertension Risk Factor Explorer", layout="wide")
-
 DATA_PATH = Path(__file__).resolve().parent.parent / "data" / "hypertension_clean.csv"
+
+RED = "#D1495B"
+BLUE = "#3D7EAA"
+GREY = "#8C8C8C"
+HTN_COLOURS = {"No": BLUE, "Yes": RED}
 
 ORDERS = {
     "Age_Group": ["18-39", "40-49", "50-59", "60-69", "70+"],
-    "BMI_Category": ["Underweight", "Healthy", "Overweight", "Obese"],
+    "Gender": ["Female", "Male"],
+    "Family_History_HTN": ["No", "Yes"],
     "Salt_Intake": ["Low", "Normal", "High", "Very High"],
     "Physical_Activity": ["Active", "Moderate", "Light", "Sedentary"],
     "Alcohol_Consumption": ["None", "Occasional", "Moderate", "Heavy"],
     "Smoking_Status": ["Never", "Former", "Current"],
     "Stress_Level": ["Low", "Moderate", "High", "Very High"],
     "Sleep_Category": ["Short (<6h)", "Normal (6-9h)", "Long (9h+)"],
+    "BMI_Category": ["Underweight", "Healthy", "Overweight", "Obese"],
+    "High_Waist": ["No", "Yes"],
     "Glucose_Category": ["Normal", "Prediabetes", "Diabetes range"],
     "Cholesterol_Category": ["Desirable", "Borderline high", "High"],
-    "Family_History_HTN": ["No", "Yes"],
-    "High_Waist": ["No", "Yes"],
-    "Gender": ["Female", "Male"],
-    "Lifestyle_Risk_Score": [0, 1, 2, 3, 4, 5, 6],
+    "Habit_Count": ["0", "1", "2", "3", "4", "5+"],
+    "Hypertension": ["No", "Yes"],
 }
 
-CATEGORY_LABELS = {
+FACTORS = {
     "Age_Group": "Age group",
     "Gender": "Gender",
     "Family_History_HTN": "Family history of hypertension",
@@ -37,176 +52,514 @@ CATEGORY_LABELS = {
     "Sleep_Category": "Sleep duration",
     "BMI_Category": "BMI category",
     "High_Waist": "High waist (men 102cm+, women 88cm+)",
-    "Glucose_Category": "Fasting glucose category",
-    "Cholesterol_Category": "Cholesterol category",
-    "Lifestyle_Risk_Score": "Number of unhealthy habits (0-6)",
+    "Glucose_Category": "Fasting glucose",
+    "Cholesterol_Category": "Cholesterol",
+    "Habit_Count": "Number of unhealthy habits",
 }
 
-NUMERIC_LABELS = {
+MEASUREMENTS = {
     "Age": "Age (years)",
-    "BMI": "BMI",
+    "BMI": "BMI (kg/m²)",
     "Waist_Circumference_cm": "Waist circumference (cm)",
-    "Sleep_Hours": "Sleep (hours)",
-    "Creatinine_mg_dL": "Creatinine (mg/dL)",
+    "Sleep_Hours": "Sleep (hours per night)",
     "Fasting_Glucose_mg_dL": "Fasting glucose (mg/dL)",
     "Cholesterol_mg_dL": "Cholesterol (mg/dL)",
+    "Creatinine_mg_dL": "Creatinine (mg/dL)",
 }
 
-COLOURS = {"No": "#4C78A8", "Yes": "#E45756"}
+LABELS = {**FACTORS, **MEASUREMENTS, "Rate": "Hypertension rate (%)", "Hypertension": "Hypertension"}
+
+PROFILE_CHECKS = {
+    "Family history of hypertension": lambda d: d["Family_History_HTN"].eq("Yes"),
+    "High or very high salt intake": lambda d: d["Salt_Intake"].isin(["High", "Very High"]),
+    "Sedentary": lambda d: d["Physical_Activity"].eq("Sedentary"),
+    "Current smoker": lambda d: d["Smoking_Status"].eq("Current"),
+    "Heavy alcohol use": lambda d: d["Alcohol_Consumption"].eq("Heavy"),
+    "High or very high stress": lambda d: d["Stress_Level"].isin(["High", "Very High"]),
+    "Short sleep (under 6 hours)": lambda d: d["Sleep_Category"].eq("Short (<6h)"),
+    "Obese (BMI 30+)": lambda d: d["BMI_Category"].eq("Obese"),
+    "High waist": lambda d: d["High_Waist"].eq("Yes"),
+    "Raised glucose (100+ mg/dL)": lambda d: d["Glucose_Category"].isin(["Prediabetes", "Diabetes range"]),
+    "Raised cholesterol (200+ mg/dL)": lambda d: d["Cholesterol_Category"].isin(["Borderline high", "High"]),
+}
+
+DATA_QUALITY = pd.DataFrame(
+    [
+        ["Alcohol_Consumption", 1368, "Filled with 'None'", "No non-drinker option existed, so blanks most likely mean the patient does not drink"],
+        ["Fasting_Glucose_mg_dL", 179, "Median for the patient's gender", "Median is not pulled by extreme values"],
+        ["Sleep_Hours", 163, "Median for the patient's gender", "Small amount missing (3.3%)"],
+        ["Cholesterol_mg_dL", 159, "Median for the patient's gender", "Small amount missing (3.2%)"],
+        ["Waist_Circumference_cm", 154, "Median for the patient's gender", "Men and women have different typical waist sizes"],
+        ["Creatinine_mg_dL", 133, "Median for the patient's gender", "Men usually have higher creatinine"],
+        ["Stress_Level", 91, "Most common value (Moderate)", "Very small amount missing (1.8%)"],
+        ["Salt_Intake", 61, "Most common value (Normal)", "Very small amount missing (1.2%)"],
+    ],
+    columns=["Variable", "Missing values", "How it was handled", "Why"],
+)
+DATA_QUALITY.insert(2, "Missing %", (DATA_QUALITY["Missing values"] / 5000 * 100).round(1))
 
 
 @st.cache_data
 def load_data():
-    return pd.read_csv(DATA_PATH)
+    data = pd.read_csv(DATA_PATH)
+    data["Habit_Count"] = data["Lifestyle_Risk_Score"].clip(upper=5).astype(int).astype(str).replace("5", "5+")
+    return data
 
 
-def ordered(values, col):
+def order_values(values, col):
+    values = list(pd.unique(pd.Series(values)))
     order = ORDERS.get(col)
     if order is None:
         return sorted(values)
-    return [v for v in order if v in set(values)]
+    return [v for v in order if v in values]
 
 
-def rate_table(data, col):
-    table = data.groupby(col)["Hypertension_Code"].agg(Patients="count", Rate="mean").reset_index()
-    table["Rate"] = (table["Rate"] * 100).round(1)
-    table[col] = pd.Categorical(table[col], categories=ordered(table[col].unique(), col), ordered=True)
-    return table.sort_values(col)
+def wilson_interval(cases, n, z=1.96):
+    p = cases / n
+    denom = 1 + z**2 / n
+    centre = (p + z**2 / (2 * n)) / denom
+    half = z * np.sqrt(p * (1 - p) / n + z**2 / (4 * n**2)) / denom
+    return (centre - half) * 100, (centre + half) * 100
 
 
-df = load_data()
+def rate_table(data, cols):
+    cols = [cols] if isinstance(cols, str) else list(cols)
+    table = data.groupby(cols)["Hypertension_Code"].agg(Patients="count", Cases="sum").reset_index()
+    table["Rate"] = table["Cases"] / table["Patients"] * 100
+    table["Low"], table["High"] = wilson_interval(table["Cases"], table["Patients"])
+    table["Label"] = table["Rate"].map("{:.0f}%".format)
+    return table.sort_values(
+        cols, key=lambda s: s.map({v: i for i, v in enumerate(order_values(s, s.name))})
+    ).reset_index(drop=True)
 
-st.title("Hypertension Risk Factor Explorer")
-st.caption("A tool for clinic staff to explore which patient characteristics are linked to hypertension.")
-st.warning(
-    "This app is for exploring patterns in an anonymised dataset only. "
-    "It does not diagnose or predict hypertension for any individual. "
-    "Clinical decisions should always be based on proper blood pressure measurement and professional judgement."
-)
 
-st.sidebar.header("Filter patients")
-age_range = st.sidebar.slider("Age range", int(df["Age"].min()), int(df["Age"].max()),
-                              (int(df["Age"].min()), int(df["Age"].max())))
-genders = st.sidebar.multiselect("Gender", ["Female", "Male"], default=["Female", "Male"])
-family = st.sidebar.multiselect("Family history of hypertension", ["No", "Yes"], default=["No", "Yes"])
+def rate_of(data, col, value):
+    group = data.loc[data[col] == value, "Hypertension_Code"]
+    return group.mean() * 100 if len(group) else math.nan
 
-filtered = df[
-    df["Age"].between(*age_range)
-    & df["Gender"].isin(genders)
-    & df["Family_History_HTN"].isin(family)
-]
-st.sidebar.markdown(f"**{len(filtered):,}** of {len(df):,} patients selected")
 
-if filtered.empty:
-    st.error("No patients match these filters. Please widen your selection.")
-    st.stop()
+def palette(n):
+    if n <= 2:
+        return [BLUE, RED]
+    return px.colors.sequential.Reds[-n - 1:-1] if n <= 7 else px.colors.qualitative.Safe
 
-overview_tab, explore_tab = st.tabs(["Data Overview", "Interactive Exploration"])
 
-with overview_tab:
-    st.header("Data Overview")
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Patients", f"{len(filtered):,}")
-    c2.metric("With hypertension", f"{filtered['Hypertension_Code'].mean() * 100:.1f}%")
-    c3.metric("Average age", f"{filtered['Age'].mean():.1f}")
-    c4.metric("Average BMI", f"{filtered['BMI'].mean():.1f}")
+def style(fig, height=420):
+    fig.update_layout(height=height, margin=dict(t=60, b=40, l=40, r=20),
+                      font=dict(size=14), title_font=dict(size=17))
+    return fig
+
+
+def rate_bar(table, col, title, average=None):
+    fig = px.bar(
+        table, x=col, y="Rate", text="Label",
+        error_y=table["High"] - table["Rate"], error_y_minus=table["Rate"] - table["Low"],
+        hover_data={"Patients": True, "Cases": True, "Rate": ":.1f", "Label": False},
+        category_orders={col: list(table[col])}, labels=LABELS, title=title,
+    )
+    fig.update_traces(marker_color=BLUE, textposition="inside", insidetextanchor="end",
+                      textfont=dict(color="white"), error_y=dict(color=GREY, thickness=1.2))
+    if average is not None:
+        fig.add_hline(y=average, line_dash="dash", line_color=RED,
+                      annotation_text=f"Average {average:.0f}%", annotation_position="top left")
+    fig.update_xaxes(type="category", title="")
+    return style(fig)
+
+
+def grouped_bar(table, x, colour, title):
+    fig = px.bar(
+        table, x=x, y="Rate", color=colour, barmode="group", text="Label",
+        hover_data={"Patients": True, "Cases": True, "Rate": ":.1f", "Label": False},
+        category_orders={x: order_values(table[x], x), colour: order_values(table[colour], colour)},
+        color_discrete_sequence=palette(table[colour].nunique()),
+        labels=LABELS, title=title,
+    )
+    fig.update_traces(textposition="outside")
+    fig.update_xaxes(type="category", title=LABELS.get(x, x))
+    fig.update_yaxes(range=[0, min(100, table["Rate"].max() + 15)])
+    fig.update_layout(legend_title_text=LABELS.get(colour, colour))
+    return style(fig)
+
+
+def rate_lines(table, x, colour, title):
+    fig = px.line(
+        table, x=x, y="Rate", color=colour, markers=True,
+        hover_data={"Patients": True, "Rate": ":.1f"},
+        category_orders={x: order_values(table[x], x), colour: order_values(table[colour], colour)},
+        color_discrete_sequence=palette(table[colour].nunique()), labels=LABELS, title=title,
+    )
+    fig.update_xaxes(type="category")
+    fig.update_layout(legend_title_text=LABELS.get(colour, colour))
+    return style(fig)
+
+
+def profile_table(data, everyone):
+    rows = []
+    for name, check in PROFILE_CHECKS.items():
+        rows.append({"Characteristic": name, "Group": "Selected patients", "Percent": check(data).mean() * 100})
+        if len(data) < len(everyone):
+            rows.append({"Characteristic": name, "Group": "All patients", "Percent": check(everyone).mean() * 100})
+    return pd.DataFrame(rows)
+
+
+def factor_gaps(data, min_patients=30):
+    rows = []
+    for col, label in FACTORS.items():
+        table = rate_table(data, col)
+        table = table[table["Patients"] >= min_patients]
+        if len(table) < 2:
+            continue
+        high, low = table.loc[table["Rate"].idxmax()], table.loc[table["Rate"].idxmin()]
+        rows.append({
+            "Factor": label,
+            "Gap": high["Rate"] - low["Rate"],
+            "Highest group": f"{high[col]} ({high['Rate']:.0f}%)",
+            "Lowest group": f"{low[col]} ({low['Rate']:.0f}%)",
+        })
+    return pd.DataFrame(rows).sort_values("Gap")
+
+
+def explain(shows, means, caution):
+    st.markdown(f"**What the data shows:** {shows}")
+    st.success(f"**Why it matters for the clinic:** {means}")
+    st.caption(f"⚠️ **Be careful:** {caution}")
+
+
+def sidebar_filters(data):
+    age_min, age_max = math.floor(data["Age"].min()), math.ceil(data["Age"].max())
+    defaults = {"age": (age_min, age_max), "gender": ["Female", "Male"], "family": ["No", "Yes"]}
+    for key, value in defaults.items():
+        st.session_state.setdefault(key, value)
+
+    st.sidebar.header("Choose a patient group")
+    st.sidebar.caption("These filters change the Data Overview and Explore Patterns tabs.")
+    age = st.sidebar.slider("Age range", age_min, age_max, key="age")
+    gender = st.sidebar.multiselect("Gender", defaults["gender"], key="gender")
+    family = st.sidebar.multiselect("Family history of hypertension", defaults["family"], key="family")
+    st.sidebar.button("Reset filters", on_click=lambda: st.session_state.update(defaults), width="stretch")
+
+    selected = data[data["Age"].between(*age) & data["Gender"].isin(gender) & data["Family_History_HTN"].isin(family)]
+    st.sidebar.metric("Patients selected", f"{len(selected):,} of {len(data):,}")
+    return selected
+
+
+def show_overview(selected, everyone):
+    st.subheader("What is our patient population like?")
+    overall = everyone["Hypertension_Code"].mean() * 100
+    rate = selected["Hypertension_Code"].mean() * 100
+    is_subset = len(selected) < len(everyone)
+
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Patients", f"{len(selected):,}")
+    c2.metric("With hypertension", f"{rate:.0f}%",
+              f"{rate - overall:+.0f} pts vs all" if is_subset else None, delta_color="inverse")
+    c3.metric("Median age", f"{selected['Age'].median():.0f}")
+    c4.metric("Women", f"{selected['Gender'].eq('Female').mean() * 100:.0f}%")
+    c5.metric("Family history", f"{selected['Family_History_HTN'].eq('Yes').mean() * 100:.0f}%")
+    st.caption(f"Ages {selected['Age'].min():.0f} to {selected['Age'].max():.0f}. "
+               f"For context, about 1 in 3 UK adults has hypertension (NHS England, 2023); "
+               f"this clinic's overall rate is {overall:.0f}%.")
 
     left, right = st.columns(2)
     with left:
-        counts = filtered["Hypertension"].value_counts().reindex(["No", "Yes"]).fillna(0).reset_index()
-        counts.columns = ["Hypertension", "Patients"]
-        fig = px.pie(counts, names="Hypertension", values="Patients", color="Hypertension",
-                     color_discrete_map=COLOURS, title="Patients with and without hypertension", hole=0.4)
-        st.plotly_chart(fig, width="stretch")
+        fig = px.histogram(selected, x="Age", color="Hypertension", nbins=36, barmode="stack",
+                           color_discrete_map=HTN_COLOURS, category_orders={"Hypertension": ["No", "Yes"]},
+                           labels=LABELS, title="Age of patients, with and without hypertension")
+        fig.update_yaxes(title="Number of patients")
+        st.plotly_chart(style(fig), width="stretch", key="chart_1")
+        st.caption("Each bar counts patients of that age; the red part shows those with hypertension. "
+                   "The red share grows with age, showing that hypertension becomes more common in older patients.")
     with right:
-        table = rate_table(filtered, "Age_Group")
-        fig = px.bar(table, x="Age_Group", y="Rate", text="Rate",
-                     title="Hypertension rate by age group",
-                     labels={"Age_Group": "Age group", "Rate": "Hypertension rate (%)"})
-        fig.update_traces(marker_color=COLOURS["Yes"], texttemplate="%{text}%")
-        st.plotly_chart(fig, width="stretch")
+        table = rate_table(selected, "Age_Group")
+        st.plotly_chart(rate_bar(table, "Age_Group", "Hypertension rate by age group", rate), width="stretch", key="chart_2")
+        st.caption("Each bar is the % of patients in that age group who have hypertension; the dashed line is the "
+                   "average for the selected patients. Thin lines on the bars show how certain each rate is.")
 
-    st.subheader("About the data")
-    st.markdown(
-        """
-- **Source:** 5,000 anonymised adult patient records with 18 original variables.
-- **Preprocessing:** missing values were filled (under 4% for most columns). Blank alcohol values were treated as non-drinkers.
-  No duplicate rows were found. New grouped features were created using standard clinical cut-offs.
-- **Blood pressure columns** define hypertension, so they are not shown as risk factors in this app.
-- **No scaling** was applied, so all values are shown in their real units.
-"""
+    profile = profile_table(selected, everyone)
+    fig = px.bar(profile, x="Percent", y="Characteristic", color="Group", barmode="group", orientation="h",
+                 color_discrete_map={"Selected patients": BLUE, "All patients": "#C9C9C9"},
+                 text=profile["Percent"].map("{:.0f}%".format),
+                 category_orders={"Characteristic": list(PROFILE_CHECKS)[::-1],
+                                  "Group": ["Selected patients", "All patients"]},
+                 labels={"Percent": "% of patients", "Characteristic": ""},
+                 title="How common is each risk factor in this group?")
+    fig.update_traces(textposition="outside")
+    fig.update_xaxes(range=[0, 100])
+    fig.update_layout(showlegend=is_subset, legend_title_text="")
+    st.plotly_chart(style(fig, height=520), width="stretch", key="chart_3")
+    st.caption("Use this to see which risk factors are most common in the patients you have selected. "
+               "When you filter, grey bars show the whole clinic for comparison.")
+
+    with st.expander("Data quality: what was cleaned and why it matters"):
+        st.markdown(
+            "- **5,000 patients, 18 original variables.** No duplicate records and no impossible values were found.\n"
+            "- **Missing values** were filled rather than deleted, so no patients were lost. "
+            "Filled values are estimates, so alcohol results in particular should be read with caution.\n"
+            "- **Blood pressure readings are not used as risk factors.** Hypertension in this dataset is defined "
+            "directly from the BP category (every Stage 1 and Stage 2 patient is 'Yes'), so using BP to explain "
+            "hypertension would be circular.\n"
+            "- **New grouped variables** use standard clinical cut-offs (WHO BMI groups, waist 102 cm men / 88 cm women, "
+            "glucose 100 and 126 mg/dL, cholesterol 200 and 240 mg/dL, short sleep under 6 hours).\n"
+            "- **No scaling** was applied, so every value is shown in its real clinical unit."
+        )
+        st.dataframe(DATA_QUALITY, hide_index=True, width="stretch")
+        st.caption("This table lists how many values were missing in each column before cleaning and how each gap "
+                   "was filled. Filling the gaps instead of deleting rows kept all 5,000 patients in the analysis.")
+
+    with st.expander("Summary statistics for the selected patients"):
+        stats = selected[list(MEASUREMENTS)].describe().T.round(1)
+        stats.index = [MEASUREMENTS[c] for c in stats.index]
+        st.dataframe(stats, width="stretch")
+        st.caption("Count, average (mean), spread (std), lowest, highest and middle values (25%, 50%, 75%) of each "
+                   "measurement for the selected patients, in real clinical units, to show what is typical in this group.")
+
+
+def finding_age(data):
+    table = rate_table(data, "Age_Group")
+    st.plotly_chart(rate_bar(table, "Age_Group", "Hypertension rate rises steadily with age",
+                             data["Hypertension_Code"].mean() * 100), width="stretch", key="chart_4")
+    explain(
+        f"The rate climbs from {table['Rate'].iloc[0]:.0f}% in 18–39 year olds to {table['Rate'].iloc[-1]:.0f}% "
+        f"in patients aged 70+. The steepest rises happen after 50.",
+        "Age is the strongest single factor, so it should be considered first when looking at any other pattern. "
+        "But a rate of almost 1 in 6 even in the youngest group shows that younger adults should not be ignored.",
+        "This is a snapshot of different people at different ages, not the same people followed over time.",
     )
 
-    with st.expander("View the filtered data"):
-        st.dataframe(filtered, width="stretch")
 
-    with st.expander("Summary statistics"):
-        st.dataframe(filtered[list(NUMERIC_LABELS)].describe().round(2).rename(columns=NUMERIC_LABELS),
-                     width="stretch")
+def finding_salt_family(data):
+    table = rate_table(data, ["Salt_Intake", "Family_History_HTN"])
+    st.plotly_chart(grouped_bar(table, "Salt_Intake", "Family_History_HTN",
+                                "Salt intake and family history together"), width="stretch", key="chart_5")
+    pivot = table.pivot(index="Salt_Intake", columns="Family_History_HTN", values="Rate")
+    rise_no = pivot.loc["Very High", "No"] - pivot.loc["Low", "No"]
+    rise_yes = pivot.loc["Very High", "Yes"] - pivot.loc["Low", "Yes"]
+    explain(
+        f"From low to very high salt, the rate rises by {rise_no:.0f} points for patients without a family history, "
+        f"but by {rise_yes:.0f} points for those with one. Patients with both a family history and very high salt "
+        f"have a rate of {pivot.loc['Very High', 'Yes']:.0f}%, the highest of any group in the analysis.",
+        "Salt seems to matter more when hypertension runs in the family. When time is short, salt-reduction "
+        "advice could be prioritised for patients with a family history.",
+        "Salt intake is self-reported in broad categories, not measured.",
+    )
 
-with explore_tab:
-    st.header("Interactive Exploration")
 
-    st.subheader("1. Hypertension rate by risk factor")
-    factor = st.selectbox("Choose a risk factor", list(CATEGORY_LABELS),
-                          format_func=lambda c: CATEGORY_LABELS[c])
-    table = rate_table(filtered, factor)
-    overall = filtered["Hypertension_Code"].mean() * 100
-    fig = px.bar(table, x=factor, y="Rate", text="Rate", hover_data=["Patients"],
-                 labels={factor: CATEGORY_LABELS[factor], "Rate": "Hypertension rate (%)"},
-                 title=f"Hypertension rate by {CATEGORY_LABELS[factor].lower()}")
-    fig.update_traces(marker_color="#4C78A8", texttemplate="%{text}%")
-    fig.update_xaxes(type="category")
-    fig.add_hline(y=overall, line_dash="dash", line_color="red",
-                  annotation_text=f"Average {overall:.1f}%")
-    st.plotly_chart(fig, width="stretch")
+def finding_waist(data):
+    subset = data[data["BMI_Category"].isin(["Overweight", "Obese"])]
+    table = rate_table(subset, ["BMI_Category", "High_Waist"])
+    st.plotly_chart(grouped_bar(table, "BMI_Category", "High_Waist",
+                                "Same BMI group, different waist size"), width="stretch", key="chart_6")
+    r_waist = data["Waist_Circumference_cm"].corr(data["Hypertension_Code"])
+    r_bmi = data["BMI"].corr(data["Hypertension_Code"])
+    pivot = table.pivot(index="BMI_Category", columns="High_Waist", values="Rate")
+    explain(
+        f"Waist size is more closely linked to hypertension (r = {r_waist:.2f}) than BMI (r = {r_bmi:.2f}). "
+        f"Among obese patients, those with a high waist have a {pivot.loc['Obese', 'Yes']:.0f}% rate compared with "
+        f"{pivot.loc['Obese', 'No']:.0f}% for those without.",
+        "Two patients with the same BMI can carry different risk depending on where they carry fat. "
+        "A tape measure adds useful information to BMI at almost no cost.",
+        "Men have larger waists and more hypertension, so part of this link reflects gender. "
+        "Sex-specific waist limits were used to reduce this.",
+    )
 
-    small = table[table["Patients"] < 50]
-    if not small.empty:
-        st.info("Groups with fewer than 50 patients: "
-                + ", ".join(f"{g} (n={n})" for g, n in zip(small[factor], small["Patients"]))
-                + ". Rates for these groups are less reliable.")
 
-    st.subheader("2. Compare two risk factors together")
-    c1, c2 = st.columns(2)
-    first = c1.selectbox("Main factor", list(CATEGORY_LABELS), index=3,
-                         format_func=lambda c: CATEGORY_LABELS[c])
-    second = c2.selectbox("Split by", [c for c in CATEGORY_LABELS if c != first], index=2,
-                          format_func=lambda c: CATEGORY_LABELS[c])
-    combo = filtered.groupby([first, second])["Hypertension_Code"].agg(Patients="count", Rate="mean").reset_index()
-    combo["Rate"] = (combo["Rate"] * 100).round(1)
-    combo[second] = combo[second].astype(str)
-    fig = px.bar(combo, x=first, y="Rate", color=second, barmode="group", hover_data=["Patients"],
-                 category_orders={first: ordered(combo[first].unique(), first),
-                                  second: [str(v) for v in ordered(filtered[second].unique(), second)]},
-                 labels={first: CATEGORY_LABELS[first], second: CATEGORY_LABELS[second],
-                         "Rate": "Hypertension rate (%)"},
-                 title=f"{CATEGORY_LABELS[first]} split by {CATEGORY_LABELS[second].lower()}")
-    fig.update_xaxes(type="category")
-    st.plotly_chart(fig, width="stretch")
+def finding_stress(data):
+    table = rate_table(data, ["Age_Group", "Stress_Level"])
+    st.plotly_chart(rate_lines(table, "Age_Group", "Stress_Level",
+                               "Stress and hypertension within each age group"), width="stretch", key="chart_7")
+    young = table[table["Age_Group"] == "18-39"].set_index("Stress_Level")["Rate"]
+    explain(
+        f"In every age group, patients with very high stress have the highest rate. Even among 18–39 year olds, "
+        f"the rate is {young['Very High']:.0f}% with very high stress compared with {young['Low']:.0f}% with low stress.",
+        "Because the pattern holds within each age group, it is not just an age effect. "
+        "Asking about stress and sleep at check-ups may help find patients at higher risk.",
+        "Stress is self-reported, and quieter patients may under-report it.",
+    )
 
-    st.subheader("3. Compare a measurement between groups")
-    measure = st.selectbox("Choose a measurement", list(NUMERIC_LABELS),
-                           format_func=lambda c: NUMERIC_LABELS[c])
-    fig = px.box(filtered, x="Hypertension", y=measure, color="Hypertension",
-                 color_discrete_map=COLOURS, category_orders={"Hypertension": ["No", "Yes"]},
-                 labels={measure: NUMERIC_LABELS[measure]},
-                 title=f"{NUMERIC_LABELS[measure]} for patients with and without hypertension")
-    st.plotly_chart(fig, width="stretch")
-    means = filtered.groupby("Hypertension")[measure].mean().round(1)
-    st.write(f"Average {NUMERIC_LABELS[measure].lower()}: **{means.get('No', float('nan'))}** without hypertension "
-             f"vs **{means.get('Yes', float('nan'))}** with hypertension.")
 
+def finding_habits(data):
+    table = rate_table(data, "Habit_Count")
+    table["Habit_Count_Label"] = table["Habit_Count"] + "<br>(n=" + table["Patients"].astype(str) + ")"
+    fig = rate_bar(table, "Habit_Count", "Unhealthy habits add up", data["Hypertension_Code"].mean() * 100)
+    fig.update_xaxes(tickvals=table["Habit_Count"], ticktext=table["Habit_Count_Label"],
+                     title="Number of unhealthy habits (salt, inactivity, heavy alcohol, smoking, stress, short sleep)")
+    st.plotly_chart(fig, width="stretch", key="chart_8")
+    ages = data.groupby("Habit_Count")["Age"].mean()
+    explain(
+        f"The rate rises with every extra habit: {table['Rate'].iloc[0]:.0f}% with none, "
+        f"{table.set_index('Habit_Count').loc['2', 'Rate']:.0f}% with two and "
+        f"{table.set_index('Habit_Count').loc['4', 'Rate']:.0f}% with four. Average age is similar for every count "
+        f"({ages.min():.0f}–{ages.max():.0f} years), so this is not explained by age.",
+        "Counting habits needs no blood test, so it is a quick way to see which groups of patients carry the most "
+        "lifestyle risk and would benefit most from lifestyle advice.",
+        "This is a description of groups, not a score for individual patients. Each habit is weighted equally and "
+        "the 5+ group is small.",
+    )
+
+
+def finding_smoking(data):
+    table = rate_table(data, ["Age_Group", "Smoking_Status"])
+    st.plotly_chart(rate_lines(table, "Age_Group", "Smoking_Status",
+                               "Smoking and hypertension within each age group"), width="stretch", key="chart_9")
+    ages = data.groupby("Smoking_Status")["Age"].mean()
+    explain(
+        f"Overall, former smokers ({rate_of(data, 'Smoking_Status', 'Former'):.0f}%) look worse than current smokers "
+        f"({rate_of(data, 'Smoking_Status', 'Current'):.0f}%). But former smokers are older on average "
+        f"({ages['Former']:.0f} vs {ages['Current']:.0f} years). Within younger age groups, current smokers have the highest rates.",
+        "This is an important lesson for reading any chart in this app: a simple comparison can mislead when another "
+        "factor (here, age) is mixed in. Quitting smoking is not linked to more hypertension.",
+        "Some age groups have few current smokers, so their rates are less certain.",
+    )
+
+
+FINDINGS = {
+    "1. Age": finding_age,
+    "2. Salt + family history": finding_salt_family,
+    "3. Waist vs BMI": finding_waist,
+    "4. Stress": finding_stress,
+    "5. Habits add up": finding_habits,
+    "6. Smoking puzzle": finding_smoking,
+}
+
+
+def show_findings(everyone):
     st.subheader("Key findings from the analysis")
-    st.markdown(
-        """
-- **Age** is the strongest single factor: rates rise from about 17% (18-39) to 63% (70+).
-- **Salt and physical activity** are the strongest lifestyle factors (very high salt 54% vs low salt 18%).
-- **Waist size** is more closely linked to hypertension than BMI.
-- **Stress and short sleep** stay linked to hypertension within every age group.
-- **Salt combined with family history** gives the highest rate of any group (66%).
-- **Unhealthy habits add up:** 16% with none, rising to 60% with four.
+    st.caption(f"These findings use all {len(everyone):,} patients so they match the analysis report. "
+               "Pick a finding to see the evidence.")
+    choice = st.radio("Finding", list(FINDINGS), horizontal=True, label_visibility="collapsed")
+    FINDINGS[choice](everyone)
 
-These are patterns in this dataset, not proof of cause.
-"""
+
+def show_explorer(selected):
+    average = selected["Hypertension_Code"].mean() * 100
+
+    st.subheader("Which factors matter most for the selected patients?")
+    gaps = factor_gaps(selected)
+    fig = px.bar(gaps, x="Gap", y="Factor", orientation="h", text=gaps["Gap"].map("{:.0f} pts".format),
+                 hover_data={"Highest group": True, "Lowest group": True, "Gap": ":.1f"},
+                 labels={"Gap": "Difference between highest and lowest group (percentage points)", "Factor": ""},
+                 title="Difference in hypertension rate across the groups of each factor")
+    fig.update_traces(marker_color=BLUE, textposition="outside")
+    st.plotly_chart(style(fig, height=500), width="stretch", key="chart_10")
+    st.caption("A longer bar means the hypertension rate differs more between the groups of that factor. "
+               "Hover over a bar to see the highest and lowest groups. Groups with fewer than 30 patients are left out.")
+
+    st.divider()
+    st.subheader("Explore one risk factor")
+    c1, c2 = st.columns(2)
+    factor = c1.selectbox("Risk factor", list(FACTORS), index=3, format_func=FACTORS.get)
+    split_options = ["None"] + [c for c in FACTORS if c != factor]
+    split = c2.selectbox("Compare across", split_options,
+                         format_func=lambda c: "Nothing (single chart)" if c == "None" else FACTORS[c])
+
+    if split == "None":
+        table = rate_table(selected, factor)
+        st.plotly_chart(rate_bar(table, factor, f"Hypertension rate by {FACTORS[factor].lower()}", average),
+                        width="stretch", key="chart_11")
+        st.caption("Each bar is the % of patients in that group who have hypertension, and the dashed line is the "
+                   "average. Thin lines show the 95% confidence interval: a longer line means a less certain rate.")
+    else:
+        table = rate_table(selected, [factor, split])
+        st.plotly_chart(grouped_bar(table, factor, split,
+                                    f"{FACTORS[factor]} compared across {FACTORS[split].lower()}"),
+                        width="stretch", key="chart_12")
+        st.caption("Each colour is one group of the second factor. If the bars rise the same way for every colour, "
+                   "the two factors simply add up; if one colour rises much faster, the factors may make each other worse.")
+
+    small = table[table["Patients"] < 30]
+    if not small.empty:
+        st.warning(f"{len(small)} group(s) have fewer than 30 patients. Treat their rates with caution.")
+
+    with st.expander("See the numbers"):
+        shown = table.drop(columns=["Label"]).rename(columns={**LABELS, "Cases": "With hypertension",
+                                                              "Low": "95% CI low", "High": "95% CI high"})
+        st.dataframe(shown.round(1), hide_index=True, width="stretch")
+        st.caption("Patients is the group size, 'With hypertension' is the number of cases and the rate is the % with "
+                   "hypertension. The 95% CI is the range the true rate is likely to fall within.")
+        st.download_button("Download this table (CSV)", shown.round(1).to_csv(index=False),
+                           file_name=f"hypertension_by_{factor.lower()}.csv", mime="text/csv")
+
+    st.divider()
+    st.subheader("Compare a measurement")
+    c1, c2 = st.columns(2)
+    measure = c1.selectbox("Measurement", list(MEASUREMENTS), index=2, format_func=MEASUREMENTS.get)
+    by_gender = c2.toggle("Split by gender", value=measure == "Waist_Circumference_cm")
+    fig = px.box(selected, x="Gender" if by_gender else "Hypertension", y=measure, color="Hypertension",
+                 color_discrete_map=HTN_COLOURS, category_orders=ORDERS, labels=LABELS, points=False,
+                 title=f"{MEASUREMENTS[measure]}: patients with and without hypertension")
+    st.plotly_chart(style(fig), width="stretch", key="chart_13")
+    st.caption("The box covers the middle half of patients and the line inside it is the median; the whiskers show "
+               "the usual range. If the red box sits higher than the blue one, patients with hypertension tend to have higher values.")
+    means = selected.groupby("Hypertension")[measure].median()
+    if {"No", "Yes"} <= set(means.index):
+        st.write(f"Median {MEASUREMENTS[measure].split(' (')[0].lower()}: **{means['No']:.1f}** without hypertension "
+                 f"vs **{means['Yes']:.1f}** with hypertension.")
+
+
+def show_about():
+    st.subheader("How to use this tool")
+    st.markdown(
+        "1. **Data Overview** – understand who is in the dataset and how common each risk factor is.\n"
+        "2. **Key Findings** – the six most important patterns from the analysis, each explained in plain language.\n"
+        "3. **Explore Patterns** – use the sidebar to choose a patient group (for example, men under 50), "
+        "then see which factors matter most for them."
     )
+    st.subheader("What this tool is not")
+    st.error(
+        "This tool does not diagnose hypertension or predict risk for an individual patient. "
+        "It shows patterns across groups of patients. Diagnosis must follow proper blood pressure measurement "
+        "and clinical guidance (NICE, 2023)."
+    )
+    st.subheader("Limitations")
+    st.markdown(
+        "- **Links, not causes.** The data is a single snapshot, so it shows which factors go together with "
+        "hypertension, not what causes it.\n"
+        "- **Factors overlap.** Older patients, men and people with several unhealthy habits often appear in the "
+        "same groups, so one factor can make another look stronger or weaker (see the smoking finding).\n"
+        "- **Self-reported lifestyle data.** Salt, stress, alcohol and activity are self-reported in broad "
+        "categories, which may be inaccurate.\n"
+        "- **Filled values.** About 27% of alcohol values and under 4% of other values were missing and were filled "
+        "with estimates.\n"
+        "- **Small groups.** Some combinations contain few patients. The app warns when a group has fewer than "
+        "30 patients and shows confidence intervals.\n"
+        "- **One clinic.** Results may not apply to other populations."
+    )
+    st.subheader("References")
+    st.markdown(
+        "- British Heart Foundation (2024) *High blood pressure*. Available at: https://www.bhf.org.uk\n"
+        "- NHS England (2023) *Health Survey for England 2021: high blood pressure*. Available at: https://digital.nhs.uk\n"
+        "- NICE (2023) *Hypertension in adults: diagnosis and management (NG136)*. Available at: https://www.nice.org.uk/guidance/ng136\n"
+        "- World Health Organization (2024) *Obesity and overweight*. Available at: https://www.who.int"
+    )
+
+
+def main():
+    st.set_page_config(page_title="Hypertension Risk Factor Explorer", page_icon="🩺", layout="wide")
+    everyone = load_data()
+    selected = sidebar_filters(everyone)
+
+    st.title("🩺 Hypertension Risk Factor Explorer")
+    st.markdown("An educational tool for practice nurses and GPs to understand which patient characteristics "
+                "are linked to hypertension in this clinic's population.")
+    st.warning("**For exploring patterns only.** This app does not diagnose or predict hypertension for any "
+               "individual patient.")
+
+    overview, findings, explore, about = st.tabs(
+        ["📊 Data Overview", "💡 Key Findings", "🔍 Explore Patterns", "ℹ️ About & Limitations"])
+
+    with findings:
+        show_findings(everyone)
+    with about:
+        show_about()
+    if selected.empty:
+        for tab in (overview, explore):
+            with tab:
+                st.error("No patients match these filters. Please widen your selection or press Reset filters.")
+        return
+    with overview:
+        show_overview(selected, everyone)
+    with explore:
+        show_explorer(selected)
+
+
+main()
