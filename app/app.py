@@ -545,7 +545,7 @@ def show_about():
     st.error(
         "This tool does not diagnose hypertension or predict risk for an individual patient. "
         "It shows patterns across groups of patients. Diagnosis must follow proper blood pressure measurement "
-        "and clinical guidance (NICE, 2023)."
+        "and clinical guidance (NICE, 2026)."
     )
     st.subheader("Limitations")
     st.markdown(
@@ -563,10 +563,10 @@ def show_about():
     )
     st.subheader("References")
     st.markdown(
-        "- British Heart Foundation (2024) *High blood pressure*. Available at: https://www.bhf.org.uk\n"
-        "- NHS England (2023) *Health Survey for England 2021: high blood pressure*. Available at: https://digital.nhs.uk\n"
-        "- NICE (2023) *Hypertension in adults: diagnosis and management (NG136)*. Available at: https://www.nice.org.uk/guidance/ng136\n"
-        "- World Health Organization (2024) *Obesity and overweight*. Available at: https://www.who.int"
+        "- British Heart Foundation (2026) *High blood pressure – causes and symptoms*. Available at: https://www.bhf.org.uk/informationsupport/risk-factors/high-blood-pressure\n"
+        "- NHS England (2022) *Health Survey for England, 2021 part 1*. Available at: https://digital.nhs.uk/data-and-information/publications/statistical/health-survey-for-england/2021\n"
+        "- NICE (2026) *Hypertension in adults: diagnosis and management (NG136)*. Available at: https://www.nice.org.uk/guidance/ng136\n"
+        "- World Health Organization (2026) *Obesity and overweight*. Available at: https://www.who.int/news-room/fact-sheets/detail/obesity-and-overweight"
     )
 
 
