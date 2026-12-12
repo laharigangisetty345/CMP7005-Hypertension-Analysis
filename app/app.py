@@ -274,7 +274,7 @@ def show_overview(selected, everyone, group, noun, gaps):
     c4.metric("Women", f"{selected['Gender'].eq('Female').mean() * 100:.0f}%")
     c5.metric("Family history", f"{selected['Family_History_HTN'].eq('Yes').mean() * 100:.0f}%")
     st.caption(f"Ages {selected['Age'].min():.0f} to {selected['Age'].max():.0f}. "
-               f"For context, about 1 in 3 UK adults has hypertension (NHS England, 2023); "
+               f"For context, about 1 in 3 UK adults has hypertension (NHS England, 2022); "
                f"this clinic's overall rate is {overall:.0f}%.")
     if not gaps.empty:
         best = gaps.iloc[-1]
